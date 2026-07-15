@@ -202,6 +202,10 @@
                         <code class="text-gray-400">pipx reinstall headroom-ai --python python3.13</code>
                     </span>
                 </div>
+                <div class="mt-1 text-xs text-amber-300"
+                     x-show="cliFilteringEstimatedDollarSavings > 0"
+                     title="Directional estimate using this proxy session's blended pre-discount input-token rate; RTK counters may include global CLI activity."
+                     x-text="cliFilteringLabel + ' avoided cost this session: ~$' + formatCurrency(cliFilteringEstimatedDollarSavings) + ' estimated'"></div>
             </div>
 
             <!-- Token Savings (%) -->
@@ -440,21 +444,38 @@
         </div>
 
         <!-- Savings Breakdown -->
-        <template x-if="(stats.cost?.savings_usd || 0) > 0 || (stats.cost?.cache_savings_usd || 0) > 0">
+        <template x-if="estimatedSessionDollarSavings > 0">
             <div class="bg-surface rounded-lg p-4 border border-border mb-6">
-                <div class="text-sm font-medium text-gray-300 mb-3">Savings Breakdown</div>
-                <div class="flex items-center gap-8">
-                    <div>
+                <div class="flex flex-col gap-1 mb-3 sm:flex-row sm:items-center sm:justify-between">
+                    <div class="text-sm font-medium text-gray-300">Savings Breakdown</div>
+                    <div class="text-xs text-gray-500">RTK uses this session's blended pre-discount input rate</div>
+                </div>
+                <div class="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
+                    <div class="rounded-lg border border-border bg-card-alt p-3">
                         <div class="text-xs text-gray-500 mb-1">Compression</div>
-                        <div class="text-2xl font-light tabular-nums text-emerald-400" x-text="'$' + formatCurrency(stats.cost?.compression_savings_usd || 0)"></div>
+                        <div class="text-2xl font-light tabular-nums text-emerald-400" x-text="'$' + formatCurrency(sessionCompressionDollarSavings)"></div>
+                        <div class="text-xs text-gray-500">Tracked proxy savings</div>
                     </div>
-                    <template x-if="(stats.cost?.cache_savings_usd || 0) > 0">
-                        <div>
-                            <div class="text-xs text-gray-500 mb-1">Prefix Cache Discount</div>
-                            <div class="text-2xl font-light tabular-nums text-cyan-400" x-text="'$' + formatCurrency(stats.cost?.cache_savings_usd || 0)"></div>
-                            <div class="text-xs text-gray-500">Provider-native caching</div>
-                        </div>
-                    </template>
+                    <div class="rounded-lg border border-border bg-card-alt p-3">
+                        <div class="text-xs text-gray-500 mb-1">Prefix Cache Discount</div>
+                        <div class="text-2xl font-light tabular-nums text-cyan-400" x-text="'$' + formatCurrency(sessionCacheDollarSavings)"></div>
+                        <div class="text-xs text-gray-500">Tracked provider discount</div>
+                    </div>
+                    <div class="rounded-lg border border-amber-500/30 bg-amber-500/5 p-3">
+                        <div class="text-xs text-gray-500 mb-1" x-text="cliFilteringLabel + ' Avoided Cost (estimated)'"></div>
+                        <div class="text-2xl font-light tabular-nums text-amber-300" x-text="'$' + formatCurrency(cliFilteringEstimatedDollarSavings)"></div>
+                        <div class="text-xs text-gray-500"
+                             x-text="formatNumber(cliFilteringSaved) + ' tokens × $' + formatCurrency(cliFilteringEstimatedRatePerMillion) + '/M'"></div>
+                    </div>
+                    <div class="rounded-lg border border-emerald-500/30 bg-emerald-500/5 p-3">
+                        <div class="text-xs text-gray-500 mb-1">Estimated Session Total</div>
+                        <div class="text-2xl font-light tabular-nums text-emerald-300" x-text="'$' + formatCurrency(estimatedSessionDollarSavings)"></div>
+                        <div class="text-xs text-gray-500"
+                             x-text="'$' + formatCurrency(sessionTrackedDollarSavings) + ' tracked + $' + formatCurrency(cliFilteringEstimatedDollarSavings) + ' estimated'"></div>
+                    </div>
+                </div>
+                <div class="mt-3 text-xs text-gray-600 leading-relaxed">
+                    RTK avoided cost is directional, not billed savings. RTK counters may include global CLI activity and are not attributable to a specific model; the estimate applies this proxy session's observed blended model rate before tracked discounts.
                 </div>
             </div>
         </template>
@@ -2615,6 +2636,47 @@
                         ?? this.stats.tokens?.cli_tokens_avoided
                         ?? this.stats.tokens?.rtk_saved
                         ?? 0;
+                },
+
+                get sessionCompressionDollarSavings() {
+                    return this.stats.cost?.compression_savings_usd
+                        ?? this.stats.cost?.savings_usd
+                        ?? 0;
+                },
+
+                get sessionCacheDollarSavings() {
+                    return this.stats.cost?.cache_savings_usd || 0;
+                },
+
+                get sessionTrackedDollarSavings() {
+                    return this.sessionCompressionDollarSavings + this.sessionCacheDollarSavings;
+                },
+
+                get cliFilteringEstimatedRatePerMillion() {
+                    const proxyInputTokens = this.stats.tokens?.proxy_total_before_compression
+                        || ((this.stats.cost?.total_input_tokens || 0)
+                            + (this.stats.tokens?.proxy_compression_saved || 0));
+                    if (proxyInputTokens <= 0) return 0;
+
+                    // Reconstruct cost before tracked compression and cache
+                    // discounts. The observed model mix provides a blended
+                    // rate for otherwise unattributed CLI-output tokens.
+                    const costWithHeadroom = this.stats.cost?.total_input_cost_usd
+                        ?? this.stats.cost?.cost_with_headroom_usd
+                        ?? 0;
+                    const grossInputCost = costWithHeadroom + this.sessionTrackedDollarSavings;
+                    return grossInputCost / proxyInputTokens * 1_000_000;
+                },
+
+                get cliFilteringEstimatedDollarSavings() {
+                    return this.cliFilteringSaved
+                        * this.cliFilteringEstimatedRatePerMillion
+                        / 1_000_000;
+                },
+
+                get estimatedSessionDollarSavings() {
+                    return this.sessionTrackedDollarSavings
+                        + this.cliFilteringEstimatedDollarSavings;
                 },
 
                 get cliFilteringShareOfTotal() {

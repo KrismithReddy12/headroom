@@ -754,6 +754,22 @@ def test_dashboard_session_metrics_do_not_repeat_proxy_tokens_without_new_contex
     assert "Proxy Removed" in html
 
 
+def test_dashboard_estimates_cli_filtering_dollars_only_in_monetary_sections() -> None:
+    html = get_dashboard_html()
+
+    assert "Avoided Cost (estimated)" in html
+    assert "avoided cost this session" in html
+    assert "Estimated Session Total" in html
+    assert "cliFilteringEstimatedRatePerMillion" in html
+    assert "cliFilteringEstimatedDollarSavings" in html
+    assert "directional, not billed savings" in html
+    assert "global CLI activity" in html
+
+    token_usage = html.split("<!-- Token Usage -->", 1)[1].split("<!-- Providers -->", 1)[0]
+    assert "cliFilteringSaved" in token_usage
+    assert "cliFilteringEstimatedDollarSavings" not in token_usage
+
+
 def test_proxy_throughput_in_stats_endpoint(monkeypatch: pytest.MonkeyPatch) -> None:
     """Verify that the /stats endpoint includes a 'throughput' key in the response.
 
