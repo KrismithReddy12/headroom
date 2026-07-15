@@ -754,7 +754,7 @@ def build_dashboard_router(proxy: HeadroomProxy, config: ProxyConfig) -> APIRout
             _stats_snapshot["expires_at"] = time.monotonic() + DASHBOARD_STATS_CACHE_TTL_SECONDS
             return payload
 
-    @router.get("/stats")
+    @router.get("/stats", response_model=None)
     async def stats(
         request: Request, cached: bool = False, recent_limit: int = RECENT_REQUEST_RENDER_DEFAULT
     ) -> dict[str, Any]:

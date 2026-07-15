@@ -3,7 +3,7 @@
 import json
 import re
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 DASHBOARD_DIR = Path(__file__).parent
 TEMPLATES_DIR = DASHBOARD_DIR / "templates"
@@ -23,7 +23,7 @@ HELP_DATA_SCRIPT_RE = re.compile(r"[ \t]*<!-- HELP_TEXT_DATA -->\n?")
 
 
 def _load_help_text() -> dict[str, Any]:
-    return json.loads(HELP_TEXT_PATH.read_text(encoding="utf-8"))
+    return cast("dict[str, Any]", json.loads(HELP_TEXT_PATH.read_text(encoding="utf-8")))
 
 
 def get_dashboard_html() -> str:
