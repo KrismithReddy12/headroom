@@ -620,6 +620,47 @@ def test_openai_responses_adapter_excludes_tool_case_insensitively_with_debug(mo
     assert new_payload == payload
 
 
+def test_openai_responses_adapter_keeps_websearch_output_verbatim():
+    """Default-excluded web tools must bypass both lossy and lossless rewrites."""
+    router = ContentRouter()
+
+    def compress(self, content: str, **_kwargs):
+        return RouterCompressionResult(
+            compressed="should not be used",
+            original=content,
+            strategy_used=CompressionStrategy.KOMPRESS,
+        )
+
+    router.compress = MethodType(compress, router)
+    handler = _handler_with_router(router)
+    output = (
+        "{\n"
+        '  "results": [\n'
+        '    {"title": "Headroom", "snippet": "structured web payload with spacing that must remain verbatim"}\n'
+        "  ]\n"
+        "}"
+    )
+    payload = {
+        "model": "gpt-5",
+        "input": [
+            {"type": "function_call", "call_id": "call_1", "name": "WebSearch", "arguments": "{}"},
+            {"type": "function_call_output", "call_id": "call_1", "output": output},
+        ],
+    }
+
+    new_payload, modified, saved, *_ = (
+        handler._compress_openai_responses_live_text_units_with_router(
+            payload,
+            model="gpt-5",
+            request_id="req_test",
+        )
+    )
+
+    assert modified is False
+    assert saved == 0
+    assert new_payload == payload
+
+
 def test_openai_responses_adapter_compresses_non_excluded_tool_outputs():
     """Only excluded tools are protected; other tool outputs still compress."""
     router = ContentRouter()
@@ -749,3 +790,104 @@ def test_openai_responses_payload_routes_through_content_router_without_rust(
     assert reason is None
     assert new_payload["input"][0]["output"] == "compressed fallback"
     assert any(t.startswith("router:openai:responses:") for t in transforms)
+
+
+def test_openai_responses_adapter_aggregates_small_tool_outputs_before_floor():
+    """Regression for #2050: many individually-small tool outputs whose combined
+    size clears the floor must still reach the router.
+
+    The Responses path extracts each ``function_call_output`` as its own unit.
+    A per-item size floor would reject every unit in a session made of many
+    small tool outputs (the Codex shape), yielding 0% savings even though the
+    aggregate compressible text is large. The floor must be evaluated against
+    the aggregate of the extracted group, matching the batch (Anthropic) path.
+    """
+    router = ContentRouter()
+
+    def compress(self, content: str, **_kwargs):
+        return RouterCompressionResult(
+            compressed="tiny summary",
+            original=content,
+            strategy_used=CompressionStrategy.KOMPRESS,
+        )
+
+    router.compress = MethodType(compress, router)
+    handler = _handler_with_router(router)
+
+    # Each output is individually below OPENAI_RESPONSES_ROUTER_MIN_BYTES (512),
+    # but the four combined exceed it — exactly the case that used to floor to
+    # zero savings. Guard the premise so the test stays honest if the byte
+    # shapes drift.
+    floor = OpenAIHandlerMixin.OPENAI_RESPONSES_ROUTER_MIN_BYTES
+    outputs = [" ".join(f"tok{i}_{j}" for j in range(30)) for i in range(4)]
+    assert all(len(o.encode("utf-8")) < floor for o in outputs)
+    assert sum(len(o.encode("utf-8")) for o in outputs) >= floor
+
+    payload = {
+        "model": "gpt-5",
+        "input": [
+            {
+                "type": "function_call_output",
+                "call_id": f"c{i}",
+                "output": output,
+            }
+            for i, output in enumerate(outputs)
+        ],
+    }
+
+    new_payload, modified, saved, transforms, units_by_category, _strategy_chain, _attempted = (
+        handler._compress_openai_responses_live_text_units_with_router(
+            payload,
+            model="gpt-5",
+            request_id="req_aggregate_floor",
+        )
+    )
+
+    assert modified is True
+    assert saved > 0
+    # No unit should be size-floored; every extracted unit is compressed.
+    assert "size_floor" not in units_by_category
+    assert units_by_category == {"applied": len(outputs)}
+    assert all(item["output"] == "tiny summary" for item in new_payload["input"])
+
+
+def test_openai_responses_adapter_floors_when_aggregate_below_threshold():
+    """Complement to #2050: when the *whole* group is below the floor the units
+    are still skipped, so trivially small payloads don't churn the router.
+    """
+    router = ContentRouter()
+
+    def compress(self, content: str, **_kwargs):  # pragma: no cover - must not run
+        raise AssertionError("aggregate below floor should skip compression")
+
+    router.compress = MethodType(compress, router)
+    handler = _handler_with_router(router)
+
+    floor = OpenAIHandlerMixin.OPENAI_RESPONSES_ROUTER_MIN_BYTES
+    outputs = ["ok", "done"]
+    assert sum(len(o.encode("utf-8")) for o in outputs) < floor
+
+    payload = {
+        "model": "gpt-5",
+        "input": [
+            {
+                "type": "function_call_output",
+                "call_id": f"c{i}",
+                "output": output,
+            }
+            for i, output in enumerate(outputs)
+        ],
+    }
+
+    new_payload, modified, saved, _transforms, units_by_category, _strategy_chain, _attempted = (
+        handler._compress_openai_responses_live_text_units_with_router(
+            payload,
+            model="gpt-5",
+            request_id="req_aggregate_below",
+        )
+    )
+
+    assert modified is False
+    assert saved == 0
+    assert units_by_category == {"size_floor": len(outputs)}
+    assert new_payload == payload
