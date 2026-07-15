@@ -18,7 +18,8 @@
                     </div>
                     <div class="flex justify-between items-center" data-help-title="{{help.tokens.client_side_filtered.title}}" data-help="{{help.tokens.client_side_filtered.body}}">
                         <span class="text-sm text-gray-400" x-text="cliFilteringLabel + ' Filtered'"></span>
-                        <span class="font-mono text-sm text-emerald-400" x-text="formatNumber(cliFilteringSaved)"></span>
+                        <span class="font-mono text-sm text-emerald-400" x-show="cliFilteringAvailable" x-text="formatNumber(cliFilteringSaved)"></span>
+                        <span class="font-mono text-sm text-gray-500" x-show="!cliFilteringAvailable">not installed</span>
                     </div>
                     <div class="flex justify-between items-center" data-help-title="{{help.tokens.proxy_removed.title}}" data-help="{{help.tokens.proxy_removed.body}}">
                         <span class="text-sm text-gray-400">Proxy Removed</span>

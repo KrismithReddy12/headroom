@@ -74,6 +74,17 @@ function dashboardWasteTrendsMixin() {
                     return String(raw);
                 },
 
+                // Whether the CLI context tool (e.g. RTK) is installed. Drives the
+                // "not installed" vs real "0" distinction (#1831): a genuine zero
+                // must read differently from a missing tool. Defaults to available
+                // when the payload omits the flag (older/backend-routed stats).
+                get cliFilteringAvailable() {
+                    const layer = this.stats.savings?.by_layer?.cli_filtering?.available;
+                    if (layer !== undefined && layer !== null) return layer;
+                    const ct = this.stats.context_tool?.available;
+                    return ct === undefined || ct === null ? true : ct;
+                },
+
                 get cliFilteringSaved() {
                     return this.stats.tokens?.cli_filtering_saved
                         ?? this.stats.tokens?.cli_tokens_avoided

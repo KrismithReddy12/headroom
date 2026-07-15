@@ -1,5 +1,12 @@
 function dashboardWindowsMixin() {
     return {
+                // Live cache traffic this session. When false the Prefix Cache
+                // Impact card still renders from persisted lifetime data (#1665),
+                // but session-scoped tiles read "no activity since restart".
+                get cacheSessionActive() {
+                    return (this.stats.prefix_cache?.totals?.requests || 0) > 0;
+                },
+
                 get cacheSavingsPercent() {
                     const t = this.stats.prefix_cache?.totals || {};
                     const total = (t.cache_read_tokens || 0) + (t.cache_write_tokens || 0);
