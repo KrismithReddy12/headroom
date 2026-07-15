@@ -134,7 +134,9 @@ def build_dashboard_router(proxy: HeadroomProxy, config: ProxyConfig) -> APIRout
                     "token_accounting_status": token_accounting_status,
                     "transforms_applied": log.get("transforms_applied", []),
                     "waste_signals": log.get("waste_signals"),
-                    "tool_schema_saved_tokens": _server._tool_schema_saved_from_tags(log.get("tags")),
+                    "tool_schema_saved_tokens": _server._tool_schema_saved_from_tags(
+                        log.get("tags")
+                    ),
                 }
             )
         dashboard_recent_requests = dashboard_recent_requests[-render_limit:]
@@ -1076,7 +1078,12 @@ def build_dashboard_router(proxy: HeadroomProxy, config: ProxyConfig) -> APIRout
         try:
             user_config.update(body)
         except ValueError as exc:
-            return JSONResponse(status_code=400, content={"error": str(exc)})
+            # Log the specific validation reason server-side; keep the HTTP body
+            # generic so no exception text flows to the caller (CodeQL
+            # py/stack-trace-exposure). ponytail: generic message, revisit if the
+            # dashboard needs per-field feedback via structured (non-exception) errors.
+            logger.info("dashboard /config rejected invalid input: %s", exc)
+            return JSONResponse(status_code=400, content={"error": "invalid config"})
         logger.info("dashboard config updated via /config")
         return JSONResponse(
             status_code=200,

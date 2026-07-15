@@ -1267,9 +1267,7 @@ def proxy(
         # can't be distinguished from its "daily" default, so only override here).
         stored_period = _stored_settings.get("budget_period")
         if stored_period:
-            config.budget_period = cast(
-                Literal["hourly", "daily", "monthly"], stored_period
-            )
+            config.budget_period = cast(Literal["hourly", "daily", "monthly"], stored_period)
     if config.savings_profile is None and _stored_settings.get("savings_profile"):
         config.savings_profile = _stored_settings["savings_profile"]
     if config.target_ratio is None and _stored_settings.get("target_ratio") is not None:
