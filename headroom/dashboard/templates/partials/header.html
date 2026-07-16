@@ -175,6 +175,11 @@
                         <path stroke-linecap="round" stroke-linejoin="round" stroke-width="2" d="M15 12a3 3 0 11-6 0 3 3 0 016 0z"/>
                     </svg>
                 </button>
+                <a href="/dashboard/settings" id="proxy-settings-link"
+                   class="px-3 py-1.5 text-sm rounded-md border border-border bg-surface text-gray-400 hover:text-gray-200 transition-colors"
+                   title="Proxy configuration (HEADROOM_* env vars) — separate from the dashboard budget/pricing settings above">
+                    Proxy Config
+                </a>
                 <div class="relative" x-data="{ notifOpen: false }" @click.outside="notifOpen = false">
                     <button @click="notifOpen = !notifOpen" id="notifications-toggle"
                             class="relative px-2 py-1.5 rounded-md border border-border bg-surface text-gray-400 hover:text-gray-200 transition-colors"

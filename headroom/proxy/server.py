@@ -28,6 +28,7 @@ import asyncio
 import concurrent.futures
 import contextlib
 import hmac
+import ipaddress
 import json
 import logging
 import os
@@ -39,6 +40,7 @@ from dataclasses import fields, is_dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, TypedDict, cast
+from urllib.parse import urlsplit
 
 if TYPE_CHECKING:
     from ..backends.base import Backend
@@ -53,7 +55,7 @@ try:
     import uvicorn
     from fastapi import Depends, FastAPI, HTTPException, Request
     from fastapi.middleware.cors import CORSMiddleware
-    from fastapi.responses import JSONResponse, PlainTextResponse
+    from fastapi.responses import HTMLResponse, JSONResponse, PlainTextResponse
 
     FASTAPI_AVAILABLE = True
 except ImportError:
@@ -135,6 +137,7 @@ from headroom.proxy.helpers import (
     initialize_context_tool_session_baseline,
     is_anthropic_auth,  # noqa: F401
     jitter_delay_ms,
+    resolve_display_provider,
     retry_after_ms,
 )
 from headroom.proxy.loop_callback_failure_policy import is_known_websocket_callback_failure
@@ -142,6 +145,7 @@ from headroom.proxy.loopback_guard import is_loopback_host
 from headroom.proxy.memory_handler import MemoryConfig, MemoryHandler
 
 # Data models (extracted to headroom/proxy/models.py for maintainability)
+from headroom.proxy.model_router import ModelRouter, ModelRouterConfig
 from headroom.proxy.models import CacheEntry, ProxyConfig, RateLimitState, RequestLog  # noqa: F401
 from headroom.proxy.modes import (
     PROXY_MODE_CACHE,
@@ -209,6 +213,7 @@ _AGENT_LABELS: dict[str, str] = {
     "codex": "Codex",
     "codex-cli": "Codex",
     "cursor": "Cursor",
+    "grok_build": "Grok Build",
     "copilot": "GitHub Copilot",
     "github-copilot": "GitHub Copilot",
     "aider": "Aider",
@@ -282,6 +287,23 @@ def _classify_agent_from_log(entry: dict[str, Any]) -> tuple[str, str, str]:
         return key, _agent_label(key), "provider"
 
     return "unknown", _agent_label("unknown"), "unknown"
+
+
+def _remap_provider_counts(counts: dict[str, int], config: ProxyConfig) -> dict[str, int]:
+    """Relabel ``openai`` upstream counts with the configured display provider.
+
+    Display only — the stored metrics key stays ``openai`` (issue #1533).
+    Collisions (none today) are summed defensively.
+    """
+    out: dict[str, int] = {}
+    for provider, count in counts.items():
+        display = resolve_display_provider(
+            provider,
+            openai_api_url=config.openai_api_url,
+            provider_name=config.provider_name,
+        )
+        out[display] = out.get(display, 0) + int(count)
+    return out
 
 
 def _build_agent_usage_summary(
@@ -682,6 +704,10 @@ class HeadroomProxy(
             else None
         )
         self.metrics = PrometheusMetrics(cost_tracker=self.cost_tracker, stateless=config.stateless)
+
+        # Cost-aware model routing (issue #1706). Disabled unless configured, so
+        # the default request path is unchanged.
+        self.model_router = ModelRouter(config.model_router)
 
         # Initialize transforms based on routing mode.
         #
@@ -2031,6 +2057,77 @@ def _request_is_loopback(request: Request) -> bool:
     return peer_is_trusted_gateway(client_host, load_trusted_gateway_cidrs())
 
 
+def _request_can_view_dashboard_metadata(
+    request: Request,
+    trusted_dashboard_client_cidrs: tuple[
+        ipaddress.IPv4Network | ipaddress.IPv6Network, ...
+    ],
+) -> bool:
+    """Authorize sensitive ``/stats`` metadata without widening admin access."""
+    if _request_is_loopback(request):
+        return True
+
+    from headroom.proxy.forwarded_headers import peer_is_trusted_gateway, resolve_client_ip
+    from headroom.proxy.loopback_guard import is_ip_literal_host_header
+
+    try:
+        host_header = request.headers.get("host")
+    except AttributeError:
+        return False
+    if host_header is None or not is_ip_literal_host_header(host_header):
+        return False
+
+    # CIDR authorization makes this endpoint usable by a remote dashboard, but
+    # it must not let an unrelated site read sensitive metadata through a
+    # victim's browser. Native CLI clients usually send neither header, so
+    # absence remains valid. If either browser provenance header is present,
+    # require it to identify this exact scheme/host/port.
+    if not _request_has_same_origin_or_no_provenance(request, host_header):
+        return False
+
+    return peer_is_trusted_gateway(
+        resolve_client_ip(request),
+        trusted_dashboard_client_cidrs,
+    )
+
+
+def _request_has_same_origin_or_no_provenance(
+    request: Request, host_header: str
+) -> bool:
+    """Accept no browser provenance, otherwise require same-origin headers."""
+
+    from headroom.proxy.forwarded_headers import trusted_forwarded_headers
+
+    forwarded_proto = trusted_forwarded_headers(request)["proto"]
+    request_scheme = forwarded_proto or request.url.scheme
+    expected_origin = _normalized_http_origin(f"{request_scheme}://{host_header}")
+    if expected_origin is None:
+        return False
+
+    for header_name in ("origin", "referer"):
+        header_value = request.headers.get(header_name)
+        if header_value and _normalized_http_origin(header_value) != expected_origin:
+            return False
+    return True
+
+
+def _normalized_http_origin(value: str) -> tuple[str, str, int] | None:
+    """Return a normalized HTTP(S) origin tuple."""
+
+    try:
+        parsed = urlsplit(value.strip())
+        port = parsed.port
+    except ValueError:
+        return None
+
+    scheme = parsed.scheme.lower()
+    if scheme not in {"http", "https"} or not parsed.hostname:
+        return None
+    if port is None:
+        port = 80 if scheme == "http" else 443
+    return scheme, parsed.hostname.lower(), port
+
+
 _is_known_websocket_callback_failure = is_known_websocket_callback_failure
 
 
@@ -2042,6 +2139,11 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     if not FASTAPI_AVAILABLE:
         raise ImportError("FastAPI required. Install: pip install fastapi uvicorn httpx")
 
+    from headroom.proxy.forwarded_headers import load_trusted_dashboard_client_cidrs
+
+    # Parse once at startup so invalid operator configuration fails loudly.
+    trusted_dashboard_client_cidrs = load_trusted_dashboard_client_cidrs()
+
     from contextlib import asynccontextmanager
 
     # Always-on file logging to ~/.headroom/logs/ for `headroom perf` analysis.
@@ -2051,6 +2153,17 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     _setup_file_logging()
 
     config = config or ProxyConfig()
+
+    # Defensive re-apply of file-backed settings for embedded/non-CLI callers
+    # that construct the app without going through the `headroom` CLI entrypoint
+    # (which already applies them before Click parsing). setdefault keeps
+    # explicit env exports authoritative; fail-open so it never blocks startup.
+    try:
+        from headroom import settings_store
+
+        settings_store.apply_to_environ(settings_store.load())
+    except Exception:  # noqa: BLE001 — settings load must never break startup
+        pass
 
     # Air-gap master switch. Propagate config.offline to the env so the
     # env-based egress predicates (telemetry, update check, license) all honor
@@ -2258,7 +2371,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
     # register_provider_routes's "/{path:path}" catch-all at the end.
     from headroom.proxy.routers.dashboard import build_dashboard_router
 
-    app.include_router(build_dashboard_router(proxy, config))
+    app.include_router(build_dashboard_router(proxy, config, trusted_dashboard_client_cidrs))
 
     def _iso_utc_now() -> str:
         return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
@@ -2860,6 +2973,7 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
         collect_tasks as _collect_tasks,
     )
     from headroom.proxy.loopback_guard import require_loopback as _require_loopback
+    from headroom.proxy.loopback_guard import require_same_origin as _require_same_origin
 
     @app.get("/admin/upstream", dependencies=[Depends(_require_loopback)])
     async def get_upstream():
@@ -2947,6 +3061,152 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
             content={"applied": applied, "runtime_env": runtime_env.effective_runtime_env()},
         )
 
+    # --- Dashboard settings API (loopback-gated, registry-validated) ---------
+    # Read/write the curated HEADROOM_* knobs the settings GUI manages. Writes
+    # reuse the same loopback guard as the /admin and /debug endpoints and only
+    # ever touch keys in the settings_store registry allowlist. All curated
+    # knobs are startup-captured, so a write always requires a restart to apply
+    # (Phase 3's /settings/apply drives that).
+    from headroom import settings_store
+
+    @app.get("/settings/schema", dependencies=[Depends(_require_loopback)])
+    async def settings_schema(_request: Request):
+        """Registry + grouped fields + effective values for the settings form."""
+        schema = settings_store.to_schema()
+        # Tell the UI whether this is a supervised (docker/service) install, where
+        # manifest-baked knobs (HEADROOM_PORT/HEADROOM_HOST) are owned by the
+        # install manifest and must be rendered read-only. Foreground proxies
+        # can edit everything. Fail-open to "not supervised".
+        try:
+            from headroom.install import runtime as install_runtime
+
+            _manifest, mode = install_runtime.detect_current_deployment()
+            schema["supervised"] = mode != "foreground"
+        except Exception:  # noqa: BLE001 — schema must render even if detection fails
+            schema["supervised"] = False
+        return JSONResponse(status_code=200, content=schema)
+
+    @app.get("/settings", dependencies=[Depends(_require_loopback)])
+    async def settings_get(_request: Request):
+        """Return stored (file) values only; secret fields masked."""
+        return JSONResponse(status_code=200, content=settings_store.stored_values())
+
+    @app.post("/settings", dependencies=[Depends(_require_loopback), Depends(_require_same_origin)])
+    async def settings_post(request: Request):
+        """Persist settings. Unknown key -> 400; bad type/enum/range -> 422.
+
+        Loopback-only (mutates process configuration; treated as an admin
+        action). The audit log records which keys changed — never their values,
+        so no secret is leaked.
+        """
+        try:
+            body = await request.json()
+        except (ValueError, UnicodeDecodeError):
+            body = None
+        if not isinstance(body, dict) or not isinstance(body.get("values"), dict):
+            return JSONResponse(
+                status_code=400,
+                content={"error": "expected a JSON object with a `values` object"},
+            )
+        values = body["values"]
+        before = settings_store.load()
+        try:
+            settings_store.save(values)
+        except settings_store.SettingsValidationError as exc:
+            if exc.unknown_keys:
+                return JSONResponse(
+                    status_code=400,
+                    content={"error": "unknown settings key(s)", "unknown_keys": exc.unknown_keys},
+                )
+            return JSONResponse(
+                status_code=422,
+                content={"error": "invalid settings value(s)", "field_errors": exc.field_errors},
+            )
+        after = settings_store.load()
+        changed_keys = sorted(k for k in set(before) | set(after) if before.get(k) != after.get(k))
+        record_admin_action(
+            request=request,
+            action="settings_update",
+            status_code=200,
+            details={"changed_keys": changed_keys},
+        )
+        return JSONResponse(
+            status_code=200,
+            content={"ok": True, "needs_restart": bool(changed_keys), "changed_keys": changed_keys},
+        )
+
+    @app.post(
+        "/settings/apply", dependencies=[Depends(_require_loopback), Depends(_require_same_origin)]
+    )
+    async def settings_apply(request: Request):
+        """Persist settings (optional body) then restart the proxy to apply them.
+
+        Loopback-only. Service deployments self-restart (one-click): we flush a
+        202 BEFORE the detached restarter tears this process down, and the UI
+        polls /health to detect the proxy returning. Docker deployments cannot
+        self-restart (no docker socket in-container), so we surface the host
+        command instead. Foreground `headroom proxy` returns a manual-restart
+        instruction. /health is the single source of truth for "proxy is back".
+        """
+        from starlette.background import BackgroundTask
+
+        from headroom.install import runtime as install_runtime
+
+        try:
+            body = await request.json()
+        except (ValueError, UnicodeDecodeError):
+            body = None
+        # `values` is optional — the UI may have already saved via POST /settings.
+        # When present, persist it under the same validation contract.
+        if isinstance(body, dict) and isinstance(body.get("values"), dict):
+            try:
+                settings_store.save(body["values"])
+            except settings_store.SettingsValidationError as exc:
+                if exc.unknown_keys:
+                    return JSONResponse(
+                        status_code=400,
+                        content={
+                            "error": "unknown settings key(s)",
+                            "unknown_keys": exc.unknown_keys,
+                        },
+                    )
+                return JSONResponse(
+                    status_code=422,
+                    content={
+                        "error": "invalid settings value(s)",
+                        "field_errors": exc.field_errors,
+                    },
+                )
+        _manifest, mode = install_runtime.detect_current_deployment()
+        record_admin_action(
+            request=request,
+            action="settings_apply",
+            status_code=202 if mode == "service" else 200,
+            details={"mode": mode},
+        )
+        if mode == "service":
+            # Flush the 202 first; run the detached restart only after the
+            # response body is sent (Starlette runs BackgroundTask post-response),
+            # so restarting our own process never drops this response.
+            return JSONResponse(
+                status_code=202,
+                content={"restarted": True, "mode": "service"},
+                background=BackgroundTask(install_runtime.restart_current_deployment),
+            )
+        result = install_runtime.restart_current_deployment()
+        return JSONResponse(status_code=200, content=result)
+
+    @app.get(
+        "/dashboard/settings",
+        response_class=HTMLResponse,
+        dependencies=[Depends(_require_loopback)],
+    )
+    async def dashboard_settings():
+        """Serve the Headroom settings GUI."""
+        from headroom.dashboard import get_settings_html
+
+        return get_settings_html()
+
     @app.get("/transformations/feed", dependencies=[Depends(_require_loopback)])
     async def transformations_feed(limit: int = 20):
         """Get recent message transformations for the live feed.
@@ -2974,7 +3234,11 @@ def create_app(config: ProxyConfig | None = None) -> FastAPI:
                     {
                         "request_id": log.get("request_id"),
                         "timestamp": log.get("timestamp"),
-                        "provider": log.get("provider"),
+                        "provider": resolve_display_provider(
+                            log.get("provider"),
+                            openai_api_url=proxy.config.openai_api_url,
+                            provider_name=proxy.config.provider_name,
+                        ),
                         "model": log.get("model"),
                         "input_tokens_original": log.get("input_tokens_original"),
                         "input_tokens_optimized": log.get("input_tokens_optimized"),
@@ -3524,6 +3788,7 @@ def _proxy_config_from_env() -> ProxyConfig:
         disable_kompress_openai=_get_env_optional_bool("HEADROOM_DISABLE_KOMPRESS_OPENAI"),
         force_kompress_all=_get_env_bool("HEADROOM_FORCE_KOMPRESS_ALL", False),
         lossless=_get_env_bool("HEADROOM_LOSSLESS", False),
+        compress_passthrough=_get_env_bool("HEADROOM_COMPRESS_PASSTHROUGH", False),
         max_connections=_get_env_int("HEADROOM_MAX_CONNECTIONS", 500),
         max_keepalive_connections=_get_env_int("HEADROOM_MAX_KEEPALIVE", 100),
         keepalive_expiry=_get_env_float("HEADROOM_KEEPALIVE_EXPIRY", 90.0),
@@ -3544,6 +3809,10 @@ def _proxy_config_from_env() -> ProxyConfig:
         read_maturation_max_hold_turns=_get_env_int("HEADROOM_READ_MATURATION_MAX_HOLD_TURNS", 25),
         read_maturation_min_size_bytes=_get_env_int(
             "HEADROOM_READ_MATURATION_MIN_SIZE_BYTES", 2048
+        ),
+        model_router=ModelRouterConfig.from_env(
+            os.environ.get("HEADROOM_MODEL_ROUTER_ENABLED"),
+            os.environ.get("HEADROOM_MODEL_ROUTES"),
         ),
     )
 
@@ -4074,6 +4343,18 @@ if __name__ == "__main__":
         ),
     )
     parser.add_argument(
+        "--compress-passthrough",
+        action="store_true",
+        help=(
+            "Also compress requests that fall through to the catch-all "
+            "passthrough handler (custom proxy paths not matched by a built-in "
+            "API route, e.g. `/api/codex-proxy/<key>/v1/responses` behind "
+            "another proxy). Applies to OpenAI Responses-shaped bodies (paths "
+            "ending in `/responses`). Off by default; also settable via "
+            "HEADROOM_COMPRESS_PASSTHROUGH=1."
+        ),
+    )
+    parser.add_argument(
         "--exclude-tools",
         default=None,
         help="Comma-separated tool names whose output is never compressed, "
@@ -4155,6 +4436,9 @@ if __name__ == "__main__":
         "HEADROOM_FORCE_KOMPRESS_ALL", False
     )
     lossless = getattr(args, "lossless", False) or _get_env_bool("HEADROOM_LOSSLESS", False)
+    compress_passthrough = args.compress_passthrough or _get_env_bool(
+        "HEADROOM_COMPRESS_PASSTHROUGH", False
+    )
 
     # Set OpenRouter API key from CLI if provided
     if hasattr(args, "openrouter_api_key") and args.openrouter_api_key:
@@ -4211,6 +4495,7 @@ if __name__ == "__main__":
         disable_kompress_openai=disable_kompress_openai,
         force_kompress_all=force_kompress_all,
         lossless=lossless,
+        compress_passthrough=compress_passthrough,
         # Connection pool settings
         max_connections=_get_env_int("HEADROOM_MAX_CONNECTIONS", args.max_connections),
         max_keepalive_connections=_get_env_int("HEADROOM_MAX_KEEPALIVE", args.max_keepalive),

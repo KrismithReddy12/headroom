@@ -60,3 +60,9 @@ def get_dashboard_html() -> str:
     html = HELP_DATA_SCRIPT_RE.sub(help_script, html)
 
     return html
+
+
+def get_settings_html() -> str:
+    """Load the settings GUI HTML template."""
+    template_path = TEMPLATES_DIR / "settings.html"
+    return template_path.read_text(encoding="utf-8")

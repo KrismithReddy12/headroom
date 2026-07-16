@@ -9,6 +9,7 @@ is called from `create_app()` and closes over the same request-scoped
 from __future__ import annotations
 
 import asyncio
+import ipaddress
 import math
 import time
 from datetime import datetime
@@ -33,18 +34,26 @@ from headroom.proxy.server import (
     ProxyConfig,
     _build_agent_usage_summary,
     _classify_agent_from_log,
-    _request_is_loopback,
+    _remap_provider_counts,
+    _request_can_view_dashboard_metadata,
     logger,
 )
 from headroom.subscription.base import get_quota_registry
 
 
-def build_dashboard_router(proxy: HeadroomProxy, config: ProxyConfig) -> APIRouter:
+def build_dashboard_router(
+    proxy: HeadroomProxy,
+    config: ProxyConfig,
+    trusted_dashboard_client_cidrs: tuple[ipaddress.IPv4Network | ipaddress.IPv6Network, ...] = (),
+) -> APIRouter:
     """Build the router for dashboard-support endpoints.
 
     `proxy` and `config` are the same objects `create_app()` builds for the
     rest of the app; the nested routes below close over them exactly like
     they did as inline `@app.get`/`@app.post` handlers in server.py.
+    `trusted_dashboard_client_cidrs` authorizes sensitive `/stats`/
+    `/stats-lifetime` metadata for a remote dashboard peer without widening
+    admin access — see `_request_can_view_dashboard_metadata`.
     """
     router = APIRouter()
 
@@ -345,7 +354,7 @@ def build_dashboard_router(proxy: HeadroomProxy, config: ProxyConfig) -> APIRout
                 tool_schema_requests += 1
         agent_usage = _build_agent_usage_summary(
             recent_request_logs,
-            requests_by_provider=dict(m.requests_by_provider),
+            requests_by_provider=_remap_provider_counts(dict(m.requests_by_provider), proxy.config),
             requests_by_model=dict(m.requests_by_model),
             global_before_tokens=proxy_total_before_compression,
             global_after_tokens=m.tokens_input_total,
@@ -464,7 +473,7 @@ def build_dashboard_router(proxy: HeadroomProxy, config: ProxyConfig) -> APIRout
                 "cached": m.requests_cached,
                 "rate_limited": m.requests_rate_limited,
                 "failed": m.requests_failed,
-                "by_provider": dict(m.requests_by_provider),
+                "by_provider": _remap_provider_counts(dict(m.requests_by_provider), proxy.config),
                 "by_model": dict(m.requests_by_model),
                 "by_stack": dict(m.requests_by_stack),
             },
@@ -781,7 +790,9 @@ def build_dashboard_router(proxy: HeadroomProxy, config: ProxyConfig) -> APIRout
         only for loopback callers — the local dashboard. Network callers still
         get the aggregate counters but never the per-request metadata.
         """
-        include_sensitive = _request_is_loopback(request)
+        include_sensitive = _request_can_view_dashboard_metadata(
+            request, trusted_dashboard_client_cidrs
+        )
         if cached:
             payload = dict(await _get_cached_stats_payload())
             if include_sensitive:
@@ -801,6 +812,20 @@ def build_dashboard_router(proxy: HeadroomProxy, config: ProxyConfig) -> APIRout
             # _build_stats_payload bakes these in; strip for network callers.
             payload.pop("recent_requests", None)
             payload.pop("request_logs", None)
+        return payload
+
+    @router.get("/stats-lifetime", response_model=None)
+    async def stats_lifetime(request: Request) -> dict[str, Any]:
+        """Return persisted lifetime aggregates with sensitive fields gated."""
+        payload = dict(proxy.metrics.savings_tracker.lifetime_response())
+        include_sensitive = _request_can_view_dashboard_metadata(
+            request, trusted_dashboard_client_cidrs
+        )
+        if not include_sensitive:
+            payload.pop("projects", None)
+            persistence = payload.get("persistence")
+            if isinstance(persistence, dict):
+                payload["persistence"] = {**persistence, "error": None}
         return payload
 
     @router.post("/stats/reset", dependencies=[Depends(_require_loopback)])
