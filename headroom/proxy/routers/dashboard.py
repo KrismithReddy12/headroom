@@ -148,7 +148,9 @@ def build_dashboard_router(
                     ),
                 }
             )
-        dashboard_recent_requests = dashboard_recent_requests[-render_limit:]
+        # recent_requests renders newest-first (most recent at the top of the
+        # dashboard feed); request_logs stays chronological (oldest-first).
+        dashboard_recent_requests = dashboard_recent_requests[-render_limit:][::-1]
         return {
             "request_logs": recent_request_logs[-render_limit:],
             "recent_requests": dashboard_recent_requests,
